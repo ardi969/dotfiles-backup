@@ -1,0 +1,522 @@
+#!/usr/bin/env bash
+# dotfiles-backup — backup & restore dotfiles penting ke satu folder + git.
+#
+#   dotfiles-backup backup   [--dest DIR] [--include PATH]... [--prune]
+#   dotfiles-backup restore  [--dest DIR] [--yes] [--dry-run]
+#   dotfiles-backup list     [--dest DIR] [--json]
+#   dotfiles-backup status   [--dest DIR] [--json]
+#
+# File disimpan apa adanya di <dest>/files/<path relatif dari $HOME>,
+# plus manifest.tsv (path, mode, sha256, ukuran). Folder dest dijadikan
+# repo git lokal (tidak pernah di-push oleh tool ini) supaya tiap backup
+# punya riwayat. Private key & file kredensial DITOLAK, bukan cuma dilewati.
+set -euo pipefail
+
+VERSION="1.0.0"
+PROG="dotfiles-backup"
+
+COMMAND="backup"
+DEST=""
+HOME_DIR="${DOTFILES_BACKUP_HOME:-$HOME}"
+DRY_RUN=0
+NO_GIT=0
+ASSUME_YES=0
+PRUNE=0
+JSON=0
+QUIET=0
+FILE_LIST=""
+declare -a INCLUDES=()
+
+# Dotfiles yang dicari secara default (yang tidak ada dilewati diam-diam).
+DEFAULT_FILES=(
+  .bashrc .bash_profile .bash_aliases .profile
+  .zshrc .zprofile .zshenv
+  .vimrc .tmux.conf .gitconfig .inputrc .editorconfig
+  .ssh/config
+  .config/fish/config.fish
+  .config/starship.toml
+  .config/nvim/init.lua
+  .config/nvim/init.vim
+)
+
+usage() {
+  cat <<'EOF'
+dotfiles-backup — backup & restore dotfiles penting ke satu folder + git
+
+Pemakaian:
+  dotfiles-backup [backup]  [opsi]    backup dotfiles (default)
+  dotfiles-backup restore   [opsi]    kembalikan dari backup ke $HOME
+  dotfiles-backup list      [opsi]    daftar isi backup
+  dotfiles-backup status    [opsi]    bandingkan backup vs $HOME saat ini
+
+Opsi:
+  --dest DIR       folder backup (default: ~/dotfiles-backup)
+  --home DIR       home yang dibackup/di-restore (default: $HOME)
+  --include PATH   file tambahan, relatif ke home atau absolut di dalam
+                   home; bisa diulang (backup saja)
+  --file-list FILE daftar file tambahan, satu path relatif per baris,
+                   baris '#' = komentar (backup saja)
+  --prune          hapus dari backup entri yang file sumbernya sudah
+                   hilang dari home (backup saja)
+  --no-git         jangan jadikan folder backup repo git (backup saja)
+  --dry-run        tampilkan rencana tanpa mengubah apa pun
+  --yes, -y        restore tanpa konfirmasi interaktif
+  --json           output JSON (ringkasan backup/restore, list, status)
+  --quiet, -q      hanya tampilkan ringkasan akhir / error
+  -h, --help       bantuan ini
+  --version        versi
+
+Exit code: 0 OK · 1 ada perbedaan/gagal sebagian (status: ada yang
+berubah/hilang) · 2 salah pakai atau error.
+
+Keamanan: private key SSH, *.pem/*.key, .env, .netrc, isi .gnupg/.aws
+dan sejenisnya DITOLAK. Tool ini tidak pernah push ke mana pun; kalau
+kamu push folder backup ke remote publik, periksa dulu isinya
+(.gitconfig kadang memuat token).
+EOF
+}
+
+die()  { printf '%s: %s\n' "$PROG" "$*" >&2; exit 2; }
+warn() { printf '%s: %s\n' "$PROG" "$*" >&2; }
+say()  { [ "$QUIET" -eq 1 ] || [ "$JSON" -eq 1 ] || printf '%s\n' "$*"; }
+
+json_escape() {
+  local s="$1"
+  s=${s//\\/\\\\}
+  s=${s//\"/\\\"}
+  s=${s//$'\n'/\\n}
+  s=${s//$'\t'/\\t}
+  s=${s//$'\r'/\\r}
+  printf '%s' "$s"
+}
+
+sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum -- "$1" | awk '{print $1}'
+  else
+    shasum -a 256 -- "$1" | awk '{print $1}'
+  fi
+}
+
+mode_of() {
+  stat -c '%a' -- "$1" 2>/dev/null || stat -f '%Lp' -- "$1"
+}
+
+size_of() {
+  stat -c '%s' -- "$1" 2>/dev/null || stat -f '%z' -- "$1"
+}
+
+# Path yang tidak boleh pernah masuk backup. Return 0 = berbahaya.
+is_dangerous() {
+  local rel="$1" base
+  base="${rel##*/}"
+  case "/$rel/" in
+    */.gnupg/*|*/.aws/*|*/.password-store/*|*/.kube/*) return 0 ;;
+  esac
+  case "$rel" in
+    .ssh/*) [ "$rel" = ".ssh/config" ] || return 0 ;;
+  esac
+  case "$base" in
+    id_rsa|id_dsa|id_ecdsa|id_ed25519|id_ecdsa_sk|id_ed25519_sk|\
+    *.pem|*.key|*.p12|*.pfx|*.kdbx|*.keystore|\
+    .env|.env.*|.netrc|credentials|credentials.*|*.credentials|\
+    .git-credentials|*.token|*.secret)
+      return 0 ;;
+  esac
+  return 1
+}
+
+# Normalisasi path include jadi relatif terhadap HOME_DIR. Cetak hasilnya,
+# return 1 kalau tidak valid / di luar home.
+normalize_rel() {
+  local p="$1"
+  case "$p" in
+    *$'\t'*|*$'\n'*) return 1 ;;
+  esac
+  if [ "${p#/}" != "$p" ]; then
+    case "$p" in
+      "$HOME_DIR"/*) p="${p#"$HOME_DIR"/}" ;;
+      *) return 1 ;;
+    esac
+  fi
+  p="${p#./}"
+  case "/$p/" in
+    */../*|*/./*) return 1 ;;
+  esac
+  [ -n "$p" ] && [ "$p" != "." ] || return 1
+  printf '%s' "$p"
+}
+
+# --- manifest ---------------------------------------------------------------
+# Format: relpath <TAB> mode <TAB> sha256 <TAB> size
+declare -A MAN_MODE=() MAN_SHA=() MAN_SIZE=()
+declare -a MAN_PATHS=()
+
+load_manifest() {
+  local manifest="$DEST/manifest.tsv" rel mode sha size
+  MAN_MODE=(); MAN_SHA=(); MAN_SIZE=(); MAN_PATHS=()
+  [ -f "$manifest" ] || return 0
+  while IFS=$'\t' read -r rel mode sha size || [ -n "$rel" ]; do
+    [ -n "$rel" ] || continue
+    case "$rel" in '#'*) continue ;; esac
+    MAN_PATHS+=("$rel")
+    MAN_MODE["$rel"]="$mode"
+    MAN_SHA["$rel"]="$sha"
+    MAN_SIZE["$rel"]="$size"
+  done < "$manifest"
+}
+
+write_manifest() {
+  local manifest="$DEST/manifest.tsv" rel
+  {
+    printf '# dotfiles-backup manifest v1 — relpath, mode, sha256, size\n'
+    if [ "${#MAN_PATHS[@]}" -gt 0 ]; then
+      while IFS= read -r rel; do
+        printf '%s\t%s\t%s\t%s\n' "$rel" "${MAN_MODE[$rel]}" \
+          "${MAN_SHA[$rel]}" "${MAN_SIZE[$rel]}"
+      done < <(printf '%s\n' "${MAN_PATHS[@]}" | LC_ALL=C sort -u)
+    fi
+  } > "$manifest.tmp"
+  mv -- "$manifest.tmp" "$manifest"
+}
+
+in_manifest() {
+  local needle="$1" p
+  for p in "${MAN_PATHS[@]:-}"; do
+    [ "$p" = "$needle" ] && return 0
+  done
+  return 1
+}
+
+# --- backup -----------------------------------------------------------------
+cmd_backup() {
+  local -a sources=()
+  local rel src dst sha mode size copied=0 unchanged=0 skipped=0 pruned=0
+  local dest_rel=""
+
+  # Kalau dest ada di dalam home, file di dalamnya tidak boleh ikut terbackup.
+  case "$DEST" in
+    "$HOME_DIR"/*) dest_rel="${DEST#"$HOME_DIR"/}" ;;
+  esac
+
+  for rel in "${DEFAULT_FILES[@]}"; do
+    if [ -f "$HOME_DIR/$rel" ]; then
+      sources+=("$rel")
+    else
+      skipped=$((skipped + 1))
+    fi
+  done
+
+  local inc
+  for inc in "${INCLUDES[@]:-}"; do
+    [ -n "$inc" ] || continue
+    rel="$(normalize_rel "$inc")" \
+      || die "--include harus di dalam home ($HOME_DIR): $inc"
+    if is_dangerous "$rel"; then
+      die "menolak backup file kredensial/private key: $rel"
+    fi
+    [ -f "$HOME_DIR/$rel" ] || die "--include tidak ditemukan: $rel"
+    sources+=("$rel")
+  done
+
+  if [ -n "$FILE_LIST" ]; then
+    [ -f "$FILE_LIST" ] || die "--file-list tidak ditemukan: $FILE_LIST"
+    local line
+    while IFS= read -r line || [ -n "$line" ]; do
+      line="${line%%#*}"
+      line="$(printf '%s' "$line" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+      [ -n "$line" ] || continue
+      rel="$(normalize_rel "$line")" \
+        || die "path di --file-list harus di dalam home: $line"
+      if is_dangerous "$rel"; then
+        die "menolak backup file kredensial/private key: $rel"
+      fi
+      if [ -f "$HOME_DIR/$rel" ]; then
+        sources+=("$rel")
+      else
+        warn "lewati (tidak ada): $rel"
+        skipped=$((skipped + 1))
+      fi
+    done < "$FILE_LIST"
+  fi
+
+  # Dedupe sambil mempertahankan urutan.
+  local -a uniq=()
+  local -A seen=()
+  for rel in "${sources[@]:-}"; do
+    [ -n "$rel" ] || continue
+    if [ -z "${seen[$rel]:-}" ]; then
+      seen["$rel"]=1
+      uniq+=("$rel")
+    fi
+  done
+  sources=("${uniq[@]:-}")
+  # Buang elemen kosong sisa ekspansi array kosong.
+  local -a clean=()
+  for rel in "${sources[@]:-}"; do [ -n "$rel" ] && clean+=("$rel"); done
+  sources=("${clean[@]:-}")
+
+  if [ "${#sources[@]}" -eq 0 ] || { [ "${#sources[@]}" -eq 1 ] && [ -z "${sources[0]}" ]; }; then
+    die "tidak ada dotfiles yang ditemukan di $HOME_DIR"
+  fi
+
+  load_manifest
+
+  if [ "$DRY_RUN" -eq 0 ]; then
+    mkdir -p -- "$DEST/files"
+  fi
+
+  for rel in "${sources[@]}"; do
+    if [ -n "$dest_rel" ]; then
+      case "$rel" in
+        "$dest_rel"|"$dest_rel"/*)
+          warn "lewati (di dalam folder backup): $rel"
+          skipped=$((skipped + 1))
+          continue ;;
+      esac
+    fi
+    src="$HOME_DIR/$rel"
+    dst="$DEST/files/$rel"
+    sha="$(sha256_of "$src")"
+    mode="$(mode_of "$src")"
+    size="$(size_of "$src")"
+    if [ -f "$dst" ] && [ "$(sha256_of "$dst")" = "$sha" ]; then
+      unchanged=$((unchanged + 1))
+      say "  sama    $rel"
+    else
+      copied=$((copied + 1))
+      if [ "$DRY_RUN" -eq 1 ]; then
+        say "  backup  $rel (dry-run)"
+      else
+        mkdir -p -- "$(dirname -- "$dst")"
+        cp -- "$src" "$dst"
+        chmod -- "$mode" "$dst"
+        say "  backup  $rel"
+      fi
+    fi
+    if [ "$DRY_RUN" -eq 0 ]; then
+      in_manifest "$rel" || MAN_PATHS+=("$rel")
+      MAN_MODE["$rel"]="$mode"
+      MAN_SHA["$rel"]="$sha"
+      MAN_SIZE["$rel"]="$size"
+    fi
+  done
+
+  if [ "$PRUNE" -eq 1 ]; then
+    local -a kept=()
+    for rel in "${MAN_PATHS[@]:-}"; do
+      [ -n "$rel" ] || continue
+      if [ ! -f "$HOME_DIR/$rel" ]; then
+        pruned=$((pruned + 1))
+        say "  prune   $rel"
+        if [ "$DRY_RUN" -eq 0 ]; then
+          rm -f -- "$DEST/files/$rel"
+          unset 'MAN_MODE[$rel]' 'MAN_SHA[$rel]' 'MAN_SIZE[$rel]'
+        fi
+      else
+        kept+=("$rel")
+      fi
+    done
+    [ "$DRY_RUN" -eq 1 ] || MAN_PATHS=("${kept[@]:-}")
+  fi
+
+  local commit=""
+  if [ "$DRY_RUN" -eq 0 ]; then
+    write_manifest
+    # Salinan pengaman saat restore tidak boleh ikut ter-commit.
+    if [ ! -f "$DEST/.gitignore" ]; then
+      printf '.restore-backups/\n' > "$DEST/.gitignore"
+    fi
+    if [ "$NO_GIT" -eq 0 ] && command -v git >/dev/null 2>&1; then
+      if [ ! -d "$DEST/.git" ]; then
+        git -C "$DEST" init -q -b main 2>/dev/null \
+          || git -C "$DEST" init -q
+      fi
+      git -C "$DEST" add -A -- files manifest.tsv .gitignore
+      if ! git -C "$DEST" diff --cached --quiet; then
+        local name email
+        name="$(git -C "$DEST" config user.name 2>/dev/null || true)"
+        email="$(git -C "$DEST" config user.email 2>/dev/null || true)"
+        [ -n "$name" ]  || name="${USER:-dotfiles-backup}"
+        [ -n "$email" ] || email="dotfiles-backup@localhost"
+        git -C "$DEST" -c user.name="$name" -c user.email="$email" \
+          commit -q -m "Backup dotfiles $(date '+%Y-%m-%d %H:%M')"
+      fi
+      commit="$(git -C "$DEST" rev-parse --short HEAD 2>/dev/null || true)"
+    fi
+  fi
+
+  if [ "$JSON" -eq 1 ]; then
+    printf '{"dest":"%s","copied":%d,"unchanged":%d,"skipped":%d,"pruned":%d,"dry_run":%s,"commit":%s}\n' \
+      "$(json_escape "$DEST")" "$copied" "$unchanged" "$skipped" "$pruned" \
+      "$([ "$DRY_RUN" -eq 1 ] && echo true || echo false)" \
+      "$([ -n "$commit" ] && printf '"%s"' "$commit" || echo null)"
+  else
+    printf 'Backup ke %s: %d disalin, %d tidak berubah, %d dilewati' \
+      "$DEST" "$copied" "$unchanged" "$skipped"
+    [ "$pruned" -gt 0 ] && printf ', %d di-prune' "$pruned"
+    [ -n "$commit" ] && printf ' (commit %s)' "$commit"
+    [ "$DRY_RUN" -eq 1 ] && printf ' [dry-run, tidak ada yang diubah]'
+    printf '\n'
+  fi
+}
+
+# --- restore ----------------------------------------------------------------
+cmd_restore() {
+  load_manifest
+  if [ "${#MAN_PATHS[@]}" -eq 0 ]; then
+    die "tidak ada manifest di $DEST — backup dulu, atau cek --dest"
+  fi
+
+  local rel src dst restored=0 unchanged=0
+  local -a plan=()
+  for rel in "${MAN_PATHS[@]}"; do
+    if is_dangerous "$rel"; then
+      die "manifest memuat path berbahaya, restore dibatalkan: $rel"
+    fi
+    src="$DEST/files/$rel"
+    dst="$HOME_DIR/$rel"
+    [ -f "$src" ] || die "file backup hilang: $src"
+    if [ -f "$dst" ] && [ "$(sha256_of "$dst")" = "${MAN_SHA[$rel]}" ]; then
+      unchanged=$((unchanged + 1))
+      say "  sama    $rel"
+    else
+      plan+=("$rel")
+      say "  restore $rel"
+    fi
+  done
+
+  if [ "${#plan[@]}" -gt 0 ] && [ "$DRY_RUN" -eq 0 ] && [ "$ASSUME_YES" -eq 0 ]; then
+    if [ -t 0 ]; then
+      local answer=""
+      printf 'Restore %d file ke %s? File yang tertimpa disalin dulu ke %s/.restore-backups/. [y/N] ' \
+        "${#plan[@]}" "$HOME_DIR" "$DEST"
+      read -r answer || answer=""
+      case "$answer" in
+        y|Y|yes|YES) ;;
+        *) printf 'Dibatalkan.\n'; return 0 ;;
+      esac
+    else
+      die "restore mengubah file di $HOME_DIR — jalankan dengan --yes (atau --dry-run untuk melihat rencana)"
+    fi
+  fi
+
+  local stamp safety=""
+  stamp="$(date '+%Y%m%d-%H%M%S')"
+  for rel in "${plan[@]:-}"; do
+    [ -n "$rel" ] || continue
+    src="$DEST/files/$rel"
+    dst="$HOME_DIR/$rel"
+    restored=$((restored + 1))
+    [ "$DRY_RUN" -eq 1 ] && continue
+    if [ -f "$dst" ]; then
+      safety="$DEST/.restore-backups/$stamp/$rel"
+      mkdir -p -- "$(dirname -- "$safety")"
+      cp -p -- "$dst" "$safety"
+    fi
+    mkdir -p -- "$(dirname -- "$dst")"
+    case "$rel" in
+      .ssh/*) chmod 700 -- "$HOME_DIR/.ssh" ;;
+    esac
+    cp -- "$src" "$dst"
+    chmod -- "${MAN_MODE[$rel]}" "$dst"
+  done
+
+  if [ "$JSON" -eq 1 ]; then
+    printf '{"dest":"%s","restored":%d,"unchanged":%d,"dry_run":%s,"safety_backup":%s}\n' \
+      "$(json_escape "$DEST")" "$restored" "$unchanged" \
+      "$([ "$DRY_RUN" -eq 1 ] && echo true || echo false)" \
+      "$([ -n "$safety" ] && printf '"%s"' "$(json_escape "$DEST/.restore-backups/$stamp")" || echo null)"
+  else
+    printf 'Restore dari %s: %d file, %d sudah sama' "$DEST" "$restored" "$unchanged"
+    [ -n "$safety" ] && printf ' (salinan lama di %s/.restore-backups/%s)' "$DEST" "$stamp"
+    [ "$DRY_RUN" -eq 1 ] && printf ' [dry-run, tidak ada yang diubah]'
+    printf '\n'
+  fi
+}
+
+# --- list / status ----------------------------------------------------------
+cmd_list_status() {
+  load_manifest
+  if [ "${#MAN_PATHS[@]}" -eq 0 ]; then
+    die "tidak ada manifest di $DEST — backup dulu, atau cek --dest"
+  fi
+
+  local rel status problems=0 first=1
+  local -a sorted=()
+  while IFS= read -r rel; do sorted+=("$rel"); done \
+    < <(printf '%s\n' "${MAN_PATHS[@]}" | LC_ALL=C sort -u)
+
+  [ "$JSON" -eq 1 ] && printf '['
+  [ "$JSON" -eq 0 ] && printf '%-40s %-14s %6s %10s\n' "PATH" "STATUS" "MODE" "SIZE"
+  for rel in "${sorted[@]}"; do
+    if [ ! -f "$DEST/files/$rel" ]; then
+      status="missing-backup"
+    elif [ ! -f "$HOME_DIR/$rel" ]; then
+      status="missing-home"
+    elif [ "$(sha256_of "$HOME_DIR/$rel")" = "${MAN_SHA[$rel]}" ]; then
+      status="ok"
+    else
+      status="changed"
+    fi
+    [ "$status" = "ok" ] || problems=$((problems + 1))
+    if [ "$JSON" -eq 1 ]; then
+      [ "$first" -eq 1 ] || printf ','
+      first=0
+      printf '{"path":"%s","status":"%s","mode":"%s","size":%s,"sha256":"%s"}' \
+        "$(json_escape "$rel")" "$status" "${MAN_MODE[$rel]}" \
+        "${MAN_SIZE[$rel]}" "${MAN_SHA[$rel]}"
+    else
+      printf '%-40s %-14s %6s %10s\n' "$rel" "$status" \
+        "${MAN_MODE[$rel]}" "${MAN_SIZE[$rel]}"
+    fi
+  done
+  [ "$JSON" -eq 1 ] && printf ']\n'
+
+  if [ "$COMMAND" = "status" ] && [ "$problems" -gt 0 ]; then
+    exit 1
+  fi
+}
+
+# --- argumen ----------------------------------------------------------------
+if [ "$#" -gt 0 ]; then
+  case "$1" in
+    backup|restore|list|status) COMMAND="$1"; shift ;;
+  esac
+fi
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    backup|restore|list|status) COMMAND="$1"; shift ;;
+    --dest)      [ "$#" -ge 2 ] || die "--dest butuh argumen"; DEST="$2"; shift 2 ;;
+    --home)      [ "$#" -ge 2 ] || die "--home butuh argumen"; HOME_DIR="$2"; shift 2 ;;
+    --include)   [ "$#" -ge 2 ] || die "--include butuh argumen"; INCLUDES+=("$2"); shift 2 ;;
+    --file-list) [ "$#" -ge 2 ] || die "--file-list butuh argumen"; FILE_LIST="$2"; shift 2 ;;
+    --prune)     PRUNE=1; shift ;;
+    --no-git)    NO_GIT=1; shift ;;
+    --dry-run)   DRY_RUN=1; shift ;;
+    --yes|-y)    ASSUME_YES=1; shift ;;
+    --json)      JSON=1; shift ;;
+    --quiet|-q)  QUIET=1; shift ;;
+    -h|--help)   usage; exit 0 ;;
+    --version)   printf '%s %s\n' "$PROG" "$VERSION"; exit 0 ;;
+    *)           die "opsi tidak dikenal: $1 (coba --help)" ;;
+  esac
+done
+
+[ -d "$HOME_DIR" ] || die "home tidak ditemukan: $HOME_DIR"
+HOME_DIR="$(cd -- "$HOME_DIR" && pwd)"
+[ -n "$DEST" ] || DEST="$HOME_DIR/dotfiles-backup"
+case "$DEST" in
+  /*) ;;
+  *) DEST="$PWD/$DEST" ;;
+esac
+# Normalisasi dest tanpa mewajibkan foldernya sudah ada.
+DEST="$(printf '%s' "$DEST" | sed -e 's|/\./|/|g' -e 's|/*$||')"
+[ "$DEST" != "$HOME_DIR" ] || die "--dest tidak boleh sama dengan home"
+
+case "$COMMAND" in
+  backup)  cmd_backup ;;
+  restore) cmd_restore ;;
+  list|status) cmd_list_status ;;
+esac
